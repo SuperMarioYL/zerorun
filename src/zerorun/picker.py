@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from .probe import GPUProbe
+from .probe import GPUProbe, arch_family_from_compute_cap
 from .registry.schema import ModelEntry, QuantConfig
 
 __all__ = [
@@ -43,6 +43,7 @@ __all__ = [
     "accuracy_score",
     "backend_throughput",
     "vram_safety",
+    "vram_fits",
     "is_feasible",
     "feasibility_reasons",
     "score_quant",
@@ -156,6 +157,26 @@ def vram_safety(probe_vram_gb: float, min_vram_gb: float) -> float:
 # Feasibility (hard gate)
 # ---------------------------------------------------------------------------
 
+#: Slack allowed when comparing a probed VRAM total against a registry floor.
+#: GPUs report slightly less than their nominal capacity (an RTX A6000 reports
+#: 49140 MiB → 47.99 GiB, an RTX 4090 reports 24564 MiB → 23.99 GiB), so a raw
+#: ``probe_vram >= floor`` comparison rejects a card that has exactly the
+#: floor's capacity and renders the shortfall as "(-0.0 GB)". 0.25 GB covers
+#: that reporting slack and is far below the gap between the registry's
+#: adjacent VRAM floors (4–12 GB).
+VRAM_FIT_TOLERANCE_GB: float = 0.25
+
+
+def vram_fits(probe_vram_gb: float, min_vram_gb: float) -> bool:
+    """Whether a probed VRAM total clears a variant's floor.
+
+    The single definition of the VRAM fit gate: :func:`is_feasible`,
+    :func:`feasibility_reasons` and :func:`_infeasible_closeness` all call it,
+    so the verdict, the reason text and the closeness score cannot disagree.
+    """
+    return probe_vram_gb + VRAM_FIT_TOLERANCE_GB >= min_vram_gb
+
+
 def is_feasible(probe: GPUProbe, quant: QuantConfig) -> bool:
     """Whether a variant can run on the probed GPU at all.
 
@@ -163,7 +184,8 @@ def is_feasible(probe: GPUProbe, quant: QuantConfig) -> bool:
 
     1. A usable NVIDIA GPU was detected (``probe.has_gpu`` — true whenever VRAM
        is known, including the partial case where the compute cap is unknown).
-    2. VRAM fits: ``probe.vram_gb >= quant.min_vram_gb``.
+    2. VRAM fits: :func:`vram_fits` (the floor plus the reporting-slack
+       tolerance) is satisfied.
     3. Compute-capability floor met: ``probe.compute_cap >=
        quant.compute_cap_min`` (a 0 floor means "any arch" and always passes).
        This is the "arch match" — per ``probe.py``, the coarse arch families
@@ -179,7 +201,7 @@ def is_feasible(probe: GPUProbe, quant: QuantConfig) -> bool:
     """
     if not probe.has_gpu:
         return False
-    if probe.vram_gb < quant.min_vram_gb:
+    if not vram_fits(probe.vram_gb, quant.min_vram_gb):
         return False
     if (
         quant.compute_cap_min > 0
@@ -191,21 +213,15 @@ def is_feasible(probe: GPUProbe, quant: QuantConfig) -> bool:
 
 
 def _arch_label(compute_cap_min: float) -> str:
-    """Human-friendly arch name for a compute-cap floor (for reason strings)."""
-    cc = float(compute_cap_min)
-    if cc <= 0:
+    """Human-friendly arch name for a compute-cap floor (for reason strings).
+
+    Delegates to :func:`zerorun.probe.arch_family_from_compute_cap`, which owns
+    the compute-capability→family table, so a requirement string and the probe
+    panel cannot name the same threshold differently.
+    """
+    if float(compute_cap_min) <= 0:
         return "any"
-    if cc < 7.5:
-        return "pre-turing"
-    if cc < 8.0:
-        return "turing"
-    if cc < 8.9:
-        return "ampere"
-    if cc < 9.0:
-        return "ada"
-    if cc < 10.0:
-        return "hopper"
-    return "blackwell"
+    return arch_family_from_compute_cap(compute_cap_min)
 
 
 def feasibility_reasons(probe: GPUProbe, quant: QuantConfig) -> list[str]:
@@ -221,7 +237,7 @@ def feasibility_reasons(probe: GPUProbe, quant: QuantConfig) -> list[str]:
     if not probe.has_gpu:
         reasons.append("no NVIDIA GPU detected")
         return reasons
-    if probe.vram_gb < quant.min_vram_gb:
+    if not vram_fits(probe.vram_gb, quant.min_vram_gb):
         short = quant.min_vram_gb - probe.vram_gb
         reasons.append(
             f"VRAM short: have {probe.vram_gb:.1f} GB, need {quant.min_vram_gb:.0f} GB "
@@ -244,15 +260,17 @@ def _infeasible_closeness(probe: GPUProbe, quant: QuantConfig) -> float:
 
     Higher (less negative) = closer to runnable, so the infeasible block sorts
     with the closest miss first — the user sees the variant they *almost* meet
-    before the one that is hopelessly out of reach. Normalized so VRAM and
-    compute-cap shortfalls are on comparable scales. When the probe's compute
+    before the one that is hopelessly out of reach. Both terms are **relative**
+    shortfalls in (-1, 0]: the VRAM term is the fraction of the floor that is
+    missing and the compute-cap term is the fraction of the arch floor that is
+    missing, so the two axes are on comparable scales. When the probe's compute
     cap is unknown (``0.0``), the arch shortfall is not counted (the
     partial-probe graceful-degradation path does not enforce the arch floor).
     """
     if not probe.has_gpu:
         return -1.0
     score = 0.0
-    if probe.vram_gb < quant.min_vram_gb and quant.min_vram_gb > 0:
+    if quant.min_vram_gb > 0 and not vram_fits(probe.vram_gb, quant.min_vram_gb):
         # e.g. 16 GB short on a 32 GB floor -> -0.5
         score += (probe.vram_gb - quant.min_vram_gb) / quant.min_vram_gb
     if (
@@ -260,7 +278,8 @@ def _infeasible_closeness(probe: GPUProbe, quant: QuantConfig) -> float:
         and probe.compute_cap > 0
         and probe.compute_cap < quant.compute_cap_min
     ):
-        score += probe.compute_cap - quant.compute_cap_min
+        # e.g. cc 8.0 vs a 9.0 floor -> -0.11 (an 11% miss, not -1.0)
+        score += (probe.compute_cap - quant.compute_cap_min) / quant.compute_cap_min
     return score
 
 

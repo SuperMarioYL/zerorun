@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from zerorun.picker import (  # noqa: E402
     Pick,
+    _arch_label,
     accuracy_score,
     backend_throughput,
     best_pick,
@@ -28,9 +29,14 @@ from zerorun.picker import (  # noqa: E402
     pick,
     score_quant,
     select,
+    vram_fits,
     vram_safety,
 )
-from zerorun.probe import GPUProbe  # noqa: E402
+from zerorun.probe import (  # noqa: E402
+    GPUProbe,
+    arch_family_from_compute_cap,
+    parse_nvidia_smi_output,
+)
 from zerorun.registry.schema import (  # noqa: E402
     ModelEntry,
     QuantConfig,
@@ -565,6 +571,104 @@ class TestPartialProbeFeasibility(unittest.TestCase):
         self.assertFalse(zeroed.has_gpu)
         entry = self._entry([self._q("Q4_K_M", "llama.cpp", 12, cc=7.5)])
         self.assertIsNone(best_pick(zeroed, entry))
+
+
+class TestVramFitTolerance(unittest.TestCase):
+    """v0.7.0 m1_vram_floor_tolerance: a card that reports just under its
+    nominal capacity (MiB→GiB reporting slack) must clear a floor of that
+    capacity, and the shortfall text must never read "(-0.0 GB)"."""
+
+    def setUp(self):
+        # 49140 MiB is what an RTX A6000 (48 GB, cc 8.6) reports.
+        self.a6000 = parse_nvidia_smi_output("NVIDIA RTX A6000, 49140, 8.6")
+        self.rtx4090 = parse_nvidia_smi_output("NVIDIA GeForce RTX 4090, 24564, 8.9")
+
+    def test_nominal_capacity_card_clears_its_own_floor(self):
+        self.assertLess(self.a6000.vram_gb, 48)  # 47.99 — the whole point
+        q = _q("Q8_0", "llama.cpp", 48, cc=7.5)
+        self.assertTrue(vram_fits(self.a6000.vram_gb, q.min_vram_gb))
+        self.assertTrue(is_feasible(self.a6000, q))
+        self.assertEqual(feasibility_reasons(self.a6000, q), [])
+
+    def test_a6000_picks_q8_0_for_glm_52(self):
+        # The shipped glm-5.2 entry has a Q8_0 variant with a 48 GB floor and a
+        # 7.5 compute-cap floor; the A6000 meets both.
+        entry = load_model(ROOT / "registry" / "glm-5.2.yaml", "glm-5.2")
+        chosen = best_pick(self.a6000, entry)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.quant.format, "Q8_0")
+        for p in pick(self.a6000, entry):
+            for reason in p.reasons:
+                self.assertNotIn("(-0.0 GB)", reason, p.reasons)
+
+    def test_under_capacity_card_still_rejected(self):
+        # A 24 GB card against a 48 GB floor is still infeasible, with a real
+        # shortfall (no tolerance leak into the genuinely-too-small case).
+        q = _q("Q8_0", "llama.cpp", 48, cc=7.5)
+        self.assertFalse(is_feasible(self.rtx4090, q))
+        reasons = feasibility_reasons(self.rtx4090, q)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("VRAM short", reasons[0])
+        self.assertNotIn("(-0.0 GB)", reasons[0])
+
+
+class TestInfeasibleClosenessScale(unittest.TestCase):
+    """v0.7.0 m2_closeness_normalized_scale: both infeasible-closeness terms are
+    relative shortfalls, so a small arch miss outranks a much larger VRAM miss."""
+
+    def setUp(self):
+        # A 40 GB-class card (40536 MiB -> 39.59 GiB) on Ampere.
+        self.probe = GPUProbe(
+            vram_gb=39.59, compute_cap=8.0, arch_family="ampere",
+            name="40gb-ampere", source="simulated",
+        )
+        # Misses only the arch floor by 11% (8.0 vs 9.0); VRAM comfortably fits.
+        self.arch_miss = _q("NVFP4", "vllm", 32, cc=9.0)
+        # Misses only the VRAM floor by 60% (39.59 vs 100); arch fits.
+        self.vram_miss = _q("Q8_0", "llama.cpp", 100, cc=7.5)
+
+    def test_relative_arch_miss_outranks_larger_vram_miss(self):
+        arch_score = score_quant(self.probe, self.arch_miss)[0]
+        vram_score = score_quant(self.probe, self.vram_miss)[0]
+        self.assertGreater(arch_score, vram_score)
+        ranked = pick(self.probe, _entry(quants=[self.vram_miss, self.arch_miss]))
+        self.assertEqual(ranked[0].quant.format, "NVFP4")
+
+    def test_closeness_stays_negative_and_bounded(self):
+        # Still strictly negative (never compared against a feasible score) and
+        # bounded — one relative shortfall per failing axis, each > -1.
+        for probe in (
+            self.probe,
+            GPUProbe(vram_gb=24, compute_cap=8.9, arch_family="ada"),
+            GPUProbe(vram_gb=80, compute_cap=6.1, arch_family="unknown"),
+        ):
+            for quant in (self.arch_miss, self.vram_miss):
+                if is_feasible(probe, quant):
+                    continue
+                score = score_quant(probe, quant)[0]
+                self.assertLess(score, 0.0)
+                self.assertGreaterEqual(score, -2.0)
+
+
+class TestArchLabel(unittest.TestCase):
+    """v0.7.0 m3_arch_requirement_label: the requirement label comes from the
+    probe's single compute-cap→family mapping."""
+
+    def test_matches_probe_mapping(self):
+        for cc in (7.0, 7.5, 8.0, 8.6, 8.9, 9.0, 10.0):
+            self.assertEqual(
+                _arch_label(cc), arch_family_from_compute_cap(cc)
+            )
+
+    def test_zero_floor_is_any(self):
+        self.assertEqual(_arch_label(0.0), "any")
+
+    def test_volta_floor_is_not_labelled_pre_turing(self):
+        probe = GPUProbe(vram_gb=16, compute_cap=6.1, arch_family="unknown",
+                         name="pascal", source="simulated")
+        reasons = feasibility_reasons(probe, _q("Q4_K_M", "llama.cpp", 12, cc=7.0))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("(volta)", reasons[0])
 
 
 if __name__ == "__main__":

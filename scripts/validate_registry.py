@@ -42,7 +42,16 @@ def main(argv: list[str] | None = None) -> int:
     while argv:
         a = argv.pop(0)
         if a in ("--registry-dir",):
-            registry_dir = argv.pop(0) if argv else None
+            # A missing/empty value must not fall back to the default registry:
+            # that would validate a different tree than the caller pointed at
+            # and exit 0 ("all N entries valid") for the wrong directory.
+            if not argv or not argv[0]:
+                print(
+                    "validate_registry: --registry-dir needs a directory argument",
+                    file=sys.stderr,
+                )
+                return 2
+            registry_dir = argv.pop(0)
         elif a in ("-h", "--help"):
             print(__doc__)
             return 0

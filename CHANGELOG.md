@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+A fix-led release — four reproduced defects fixed, with no stack, audience or
+distribution changes and no feature milestone (the repo had zero organic
+issues/PRs at review time).
+
+### Fixed
+- **m1_vram_floor_tolerance** (HIGH, `src/zerorun/picker.py`). The VRAM gate
+  compared a probe's rounded-down GiB figure against a registry floor with a raw
+  `>=`, so a card that reports slightly under its nominal capacity was rejected
+  by a floor of that capacity. An RTX A6000 reports 49140 MiB → 47.99 GiB, so
+  `glm-5.2`'s 48 GB `Q8_0` variant was infeasible on a 48 GB card (and the
+  message read the self-contradicting "VRAM short: have 48.0 GB, need 48 GB
+  (-0.0 GB)"); `best_pick` fell back to `Q4_K_M`. The gate now goes through one
+  documented `vram_fits()` predicate with a 0.25 GB reporting-slack tolerance,
+  shared by `is_feasible`, `feasibility_reasons` and `_infeasible_closeness` so
+  the verdict, the reason text and the closeness score cannot disagree.
+- **m2_closeness_normalized_scale** (MED, `src/zerorun/picker.py`). The
+  infeasible-block ordering claimed "normalized ... comparable scales" but the
+  compute-cap term was a raw difference (range −9..0) while the VRAM term was a
+  fraction of the floor (range −1..0), so an 11% arch miss scored −1.0 and
+  ranked *below* a 76% VRAM miss (−0.76) — the inversion the surrounding comment
+  says the ordering avoids. The arch gap is now relative to its own floor, so
+  the variant the user almost meets is listed first.
+- **m3_arch_requirement_label** (LOW, `src/zerorun/picker.py`). `_arch_label`
+  re-implemented the compute-cap→family table that `probe.py` already owns, with
+  a different vocabulary: a `compute_cap_min: 7.0` (Volta, a legal registry
+  floor) was labelled "pre-turing", so an arch-short reason named the
+  requirement after the arch it excludes. It now delegates to
+  `arch_family_from_compute_cap` ("any" for a 0 floor) and the duplicate table
+  is gone.
+- **m4_validator_registry_dir_arg** (MED, `scripts/validate_registry.py`). A
+  bare `--registry-dir` with no value became `None`, silently falling back to
+  `$ZERORUN_REGISTRY_DIR` / `./registry`: the community-PR gate validated a
+  different tree than the one it was pointed at and exited 0 with "all 4
+  entr(y/ies) valid". A missing or empty value is now a usage error (exit 2).
+
+### Tests
+- `tests/test_picker.py` covers the A6000/48 GB case (the shipped `glm-5.2`
+  Q8_0 variant now wins), the tolerance boundary against a genuinely-too-small
+  card, the relative-closeness ordering, and the arch label against the probe's
+  mapping.
+- `tests/test_validate_registry.py` (new) guards the validator's
+  `--registry-dir` handling (missing/empty value, valid dir, absent dir).
+
 ## [0.6.0] - 2026-10-24
 
 A fix-led release — five reproduced defects fixed, with no stack, audience or
