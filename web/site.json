@@ -30,8 +30,8 @@
         "zh": "解释可行性"
       },
       "body": {
-        "en": "Rejected variants include their requirement shortfall.",
-        "zh": "被拒绝变体包含需求差额。"
+        "en": "Rejected variants include their requirement shortfall, and a card reporting slightly under its nominal capacity still clears a floor at that capacity.",
+        "zh": "被拒绝变体包含需求差额；报告值略低于标称容量的显卡仍可通过该容量的下限。"
       }
     },
     {
